@@ -7,7 +7,7 @@ import { ClientPolicies } from '../../../packages/application/src/client-policy.
 import { ProjectPaths } from '../../../packages/application/src/paths.js';
 import type { ServiceLease } from '../../../packages/application/src/service-connections.js';
 import { RouterRuntime } from './router-runtime.js';
-import type { RouterSession } from './router-session.js';
+import type { EmbeddedProjectBackends, RouterSession } from './router-session.js';
 
 interface RouterConnection { session: RouterSession; closeWire: () => Promise<void>; requests: number; closing?: Promise<void> }
 interface HttpConnection extends RouterConnection { handle: (request: IncomingMessage, response: ServerResponse, body?: unknown) => Promise<void> }
@@ -25,6 +25,9 @@ export class RouterDaemon {
   private sessionModule: Promise<typeof import('./router-session.js')> | undefined;
   private closing: Promise<void> | undefined;
   private starting: Promise<string> | undefined;
+  private cleaning: Promise<void> | undefined;
+  private embedded: EmbeddedProjectBackends | undefined;
+  private persistent = false;
 
   private reply(response: ServerResponse, status: number, value: unknown): void {
     response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(value));
@@ -52,14 +55,19 @@ export class RouterDaemon {
   private async session(installation: string, worker: string, workspace?: string): Promise<RouterSession> {
     // 使用运行时 URL 加载独立制品；esbuild 不把重型依赖重新内联到轻量服务中。
     const location = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'session.mjs')).href;
-    const { RouterSession } = await (this.sessionModule ??= import(location));
-    return new RouterSession(installation, worker, await new ClientPolicies().load(await ProjectPaths.open(installation)), workspace);
+    const { RouterSession, EmbeddedProjectBackends } = await (this.sessionModule ??= import(location));
+    const policy = await new ClientPolicies().load(await ProjectPaths.open(installation));
+    if (this.persistent) this.embedded ??= new EmbeddedProjectBackends();
+    return new RouterSession(installation, this.persistent ? undefined : worker, policy, workspace, this.embedded);
   }
   private release(row: RouterConnection): Promise<void> {
     return row.closing ??= Promise.resolve().then(async () => {
-      await row.closeWire();
-      while (row.requests) await new Promise(resolve => setTimeout(resolve, 20));
-      await row.session.close(); this.connections.delete(row); this.idleSince = performance.now();
+      try { await row.closeWire(); }
+      finally {
+        while (row.requests) await new Promise(resolve => setTimeout(resolve, 20));
+        try { await row.session.close(); }
+        finally { this.connections.delete(row); this.idleSince = performance.now(); }
+      }
     });
   }
   private async handle(request: IncomingMessage, response: ServerResponse, installation: string, worker: string, token: string): Promise<void> {
@@ -73,7 +81,7 @@ export class RouterDaemon {
         connectors: [...this.connections].filter(row => row.session.connected()).length, memory: process.memoryUsage() }); return;
     }
     if (this.draining) { this.reply(response, 503, { error: 'Router is draining; reconnect explicitly' }); request.resume(); return; }
-    if (request.url === '/stdio' && request.method === 'POST') {
+    if (!this.persistent && request.url === '/stdio' && request.method === 'POST') {
       if (request.headers['content-type'] !== 'application/x-ndjson') { this.reply(response, 415, { error: 'Use application/x-ndjson' }); request.resume(); return; }
       if (this.connections.size + this.initializing >= 512) { this.reply(response, 503, { error: 'Router session capacity reached' }); request.resume(); return; }
       this.initializing++;
@@ -133,8 +141,10 @@ export class RouterDaemon {
     return this.starting ??= this.listen(installation, workspace, worker, port, persistent);
   }
   private async listen(installation: string, workspace: ProjectPaths, worker: string, port: number, persistent: boolean): Promise<string> {
+    this.persistent = persistent;
     const policy = await new ClientPolicies().load(await ProjectPaths.open(installation));
-    const connections = await new RouterRuntime().connections(workspace, worker);
+    const runtime = new RouterRuntime();
+    const connections = persistent ? await runtime.persistentConnections(workspace) : await runtime.connections(workspace, worker);
     this.lease = await connections.claim('http', 'client');
     try {
       const token = this.lease.token();
@@ -162,13 +172,21 @@ export class RouterDaemon {
       this.draining = true; await this.starting?.catch(() => {}); await this.shutdown();
     })();
   }
-  private async shutdown(): Promise<void> {
+  private shutdown(): Promise<void> { return this.cleaning ??= this.releaseResources(); }
+
+  private async releaseResources(): Promise<void> {
     this.draining = true; clearInterval(this.timer);
     while (this.initializing) await new Promise(resolve => setTimeout(resolve, 20));
-    await Promise.all([...this.connections].map(row => this.release(row)));
+    const sessions = await Promise.allSettled([...this.connections].map(row => this.release(row)));
+    const resources = await Promise.allSettled([this.closeListener(), this.embedded?.close()]);
+    const identity = await Promise.allSettled([this.lease?.close()]);
+    const failure = [...sessions, ...resources, ...identity].find(row => row.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+
+  private async closeListener(): Promise<void> {
     this.server?.closeAllConnections();
     if (this.server?.listening) await new Promise<void>((accept, reject) => this.server!.close(error => error ? reject(error) : accept()));
-    await this.lease?.close();
   }
 }
 

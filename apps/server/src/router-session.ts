@@ -4,11 +4,13 @@ import { CapabilityCatalog } from '../../../packages/capability-catalog/src/inde
 import { ProjectRouter } from './project-router.js';
 import type { ClientPolicy } from '../../../packages/application/src/client-policy.js';
 import type { ProjectConnector } from './project-connector.js';
+import type { EmbeddedProjectBackends } from './embedded-project-backends.js';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CocosError } from '../../../packages/contracts/src/index.js';
 export { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 export { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+export { EmbeddedProjectBackends } from './embedded-project-backends.js';
 
 /** 工具声明共用只读目录；每个会话独立持有连接器、默认工作区和 SDK 请求状态。 */
 export class RouterSession {
@@ -17,14 +19,15 @@ export class RouterSession {
   private closing = false;
   private inFlight = 0;
   readonly factory: CocosMcpServer;
-  constructor(installation: string, workerFile: string, policy: ClientPolicy, workspacePath?: string) {
+  constructor(installation: string, workerFile: string | undefined, policy: ClientPolicy, workspacePath?: string, backends?: EmbeddedProjectBackends) {
     const projects = new ProjectRegistry(), catalog = RouterSession.catalog ??= new CapabilityCatalog();
     const connector = (): Promise<ProjectConnector> => this.connectorTask ??= import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'connector.mjs')).href)
-      .then(({ ProjectConnector }) => new ProjectConnector(projects, policy, installation, workerFile));
+      .then(({ ProjectConnector }) => new ProjectConnector(projects, policy, installation, workerFile, backends && { backends, catalog }));
     const routing = {
       projects, catalog, instructions: ProjectRouter.instructions,
+      listProjects: () => this.run(async () => this.connectorTask ? (await this.connectorTask).list() : { rows: [] }),
       call: (...args: Parameters<ProjectRouter['call']>) => this.run(async () => new ProjectRouter(await connector(), catalog, workspacePath).call(...args)),
-      resource: (uri: string) => this.run(async () => new ProjectRouter(await connector(), catalog, workspacePath).resource(uri)),
+      resource: (...args: Parameters<ProjectRouter['resource']>) => this.run(async () => new ProjectRouter(await connector(), catalog, workspacePath).resource(...args)),
     };
     this.factory = new CocosMcpServer(undefined, undefined, undefined, false, routing);
   }

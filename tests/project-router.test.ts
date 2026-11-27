@@ -37,7 +37,7 @@ class RouterFixture {
     const root = await new TestWorkspace().create('project-router-'), paths = await ProjectPaths.open(root), connections = new RoutedConnections(paths);
     connections.service = { schemaVersion: 1, projectId: connections.projectId, projectPath: root, serviceId: 'fixture-service', pid: process.pid, startedAt: new Date().toISOString(), transport: 'http', owner: 'extension', status: 'running', endpoint: 'http://127.0.0.1:1/mcp', identityEndpoint: 'http://127.0.0.1:1/identity', tokenFile: 'fixture', apiVersion: 1 };
     this.connector = new BoundConnector(new ProjectRegistry(), { schemaVersion: 1, allowedRoots: [root], autoStartBackend: false, allowProjectCode: false, clientHeartbeatSeconds: 10, clientLeaseTtlSeconds: 60, idleExitSeconds: 90 }, root, 'unused');
-    this.connector.binding = { projectId: connections.projectId, paths, descriptor: connections.service, connections, client: this.client, token: 'fixture', clientId: 'fixture', inFlight: 0 };
+    this.connector.binding = { projectId: connections.projectId, paths, descriptor: connections.service, connections, client: this.client, inFlight: 0 };
     this.router = new ProjectRouter(this.connector);
   }
 }

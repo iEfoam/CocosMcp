@@ -11,6 +11,7 @@ import { Client as HttpClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport as HttpTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Json, type EditorAdapter, type JsonObject, type JsonValue } from '../packages/contracts/src/index.js';
 import { ClientInstallation, ClientPackage } from '../packages/native-adapters/src/client-installation.js';
+import { ProjectAuthorizations } from '../packages/native-adapters/src/project-authorization.js';
 import { ProjectRegistry } from '../packages/application/src/registry.js';
 import { ProjectPaths } from '../packages/application/src/paths.js';
 import { ProjectLocator } from '../packages/application/src/project-locator.js';
@@ -73,9 +74,10 @@ class UnifiedFixture {
     const result = await client.callTool({ name, arguments: args }, { timeout: 20000 });
     assert.notEqual(result.isError, true, JSON.stringify(result)); return Json.object(result.structuredContent);
   }
-  async router() {
+  async router(persistent = false) {
     const { current } = await new ClientPackage().installed(this.installation);
-    const connections = await new RouterRuntime().connections(await ProjectPaths.open(this.root), join(this.installation, current.versionPath, 'worker.mjs'));
+    const runtime = new RouterRuntime(), paths = await ProjectPaths.open(this.root);
+    const connections = persistent ? await runtime.persistentConnections(paths) : await runtime.connections(paths, join(this.installation, current.versionPath, 'worker.mjs'));
     const descriptor = await connections.active(); assert.ok(descriptor);
     const token = await connections.token(descriptor.tokenFile, false);
     const status = async () => {
@@ -83,6 +85,27 @@ class UnifiedFixture {
       assert.equal(response.status, 200); return Json.object(Json.value(await response.json()));
     };
     return { descriptor, token, connections, status };
+  }
+  async authorize(projectPath: string): Promise<void> {
+    const extension = join(projectPath, 'extensions', 'cocos-mcp-creator3');
+    await cp(resolve('.codex-work/build/extensions/creator3'), extension, { recursive: true });
+    await new ProjectAuthorizations(this.installation).grant(projectPath, 3);
+  }
+  async creatorStub(projectPath: string): Promise<string> {
+    const creator = join(projectPath, 'Creator.app'), executable = join(creator, 'Contents/MacOS/CocosCreator');
+    await mkdir(join(creator, 'Contents/Resources/app'), { recursive: true });
+    await mkdir(join(creator, 'Contents/MacOS'), { recursive: true });
+    await writeFile(join(creator, 'Contents/Resources/app/package.json'), JSON.stringify({ version: '3.8.8' }));
+    const account = join(projectPath, '.codex-work/cache/creator-home/profiles/v2/editor');
+    await mkdir(account, { recursive: true });
+    await writeFile(join(account, 'user.json'), JSON.stringify({ session_id: 'fixture', session_key: 'fixture', cocos_uid: 1 }));
+    await writeFile(executable, `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), config = JSON.parse(fs.readFileSync(args[args.indexOf('--build') + 1].slice(11)));
+setTimeout(() => { fs.writeFileSync(path.join(config.buildPath, 'result.json'), '{}'); process.exit(36); }, 3500);
+`);
+    await chmod(executable, 0o700);
+    return creator;
   }
   async error(client: Client, name: string, args: JsonObject, code: string): Promise<void> {
     const result = await client.callTool({ name, arguments: args }, { timeout: 20000 });
@@ -139,21 +162,90 @@ test('offline unified stdio initializes without a project and advertises self-co
   } finally { await f.close(); }
 });
 
-test('verified serve entry stays available with no sessions and releases its authenticated identity on shutdown', async () => {
+test('installed HTTP service owns two authorized projects in one process and remains available between sessions', async () => {
   const f = new UnifiedFixture(); await f.setup();
-  const { current } = await new ClientPackage().installed(f.installation), paths = await ProjectPaths.open(f.root);
-  const connections = await new RouterRuntime().connections(paths, join(f.installation, current.versionPath, 'worker.mjs'));
-  const child = spawn(process.execPath, [join(f.installation, 'launcher.mjs'), '--serve', '--port', '0'], { cwd: f.root, env: paths.environment(), stdio: ['ignore', 'ignore', 'pipe'] });
+  const first = await f.game('single-http-a'), second = await f.game('single-http-b'), denied = await f.game('single-http-denied');
+  const policyFile = join(f.installation, 'policy.json'), policy = JSON.parse(await readFile(policyFile, 'utf8'));
+  await writeFile(policyFile, JSON.stringify({ ...policy, allowedRoots: [] }));
+  await f.authorize(first.root);
+  const paths = await ProjectPaths.open(f.root), connections = await new RouterRuntime().persistentConnections(paths);
+  const args = [join(f.installation, 'launcher.mjs'), '--serve', '--port', '0'];
+  const child = spawn(process.execPath, args, { cwd: f.root, env: paths.environment(), stdio: ['ignore', 'ignore', 'pipe'] });
   let logs = ''; child.stderr?.on('data', chunk => { logs += String(chunk); });
   const exited = new Promise<number | null>((accept, reject) => { child.once('error', reject); child.once('exit', accept); });
+  const clients: HttpClient[] = [], transports: HttpTransport[] = [];
   try {
     let descriptor = await connections.active();
-    for (let attempt = 0; !descriptor && attempt < 100; attempt++) { await delay(50); descriptor = await connections.active(); }
-    assert.ok(descriptor, logs); assert.equal(descriptor.pid, child.pid);
-    const router = await f.router(); assert.equal((await router.status()).loaded, false);
-    const client = await f.client(); await client.listTools(); assert.equal((await router.status()).connectors, 0); await client.close();
-    await delay(2200); assert.equal((await connections.active())?.serviceId, descriptor.serviceId);
-  } finally { child.kill('SIGTERM'); await exited; await f.stopped(connections); await f.close(); }
+    for (let attempt = 0; !descriptor?.endpoint && attempt < 100; attempt++) { await delay(50); descriptor = await connections.active(); }
+    assert.ok(descriptor?.endpoint, logs); assert.equal(descriptor.pid, child.pid);
+    const router = await f.router(true); assert.equal((await router.status()).loaded, false);
+    const duplicate = spawn(process.execPath, args, { cwd: f.root, env: paths.environment(), stdio: 'ignore' });
+    try { assert.equal(await new Promise((accept, reject) => { duplicate.once('error', reject); duplicate.once('exit', accept); }), 1); }
+    finally { if (duplicate.exitCode === null && duplicate.signalCode === null) duplicate.kill('SIGTERM'); }
+    const openHttp = async () => {
+      const transport = new HttpTransport(new URL(router.descriptor.endpoint!), { requestInit: { headers: { Authorization: `Bearer ${router.token}` } } });
+      const client = new HttpClient({ name: 'single-process-test', version: '1' });
+      clients.push(client); transports.push(transport);
+      await client.connect(transport as Parameters<HttpClient['connect']>[0]);
+      return client;
+    };
+    await Promise.all([openHttp(), openHttp()]);
+    await Promise.all(clients.map(client => client.listTools()));
+    assert.notEqual(transports[0]!.sessionId, transports[1]!.sessionId);
+    assert.equal((await router.status()).connectors, 0);
+    const rejected = await clients[1]!.callTool({ name: 'cocos_scene_query', arguments: { workspacePath: denied.root, params: {} } });
+    assert.equal(Json.object(Json.object(rejected.structuredContent).error!).code, 'PATH_OUTSIDE_PROJECT');
+    assert.equal(await denied.connections.active(), null);
+    await f.authorize(second.root);
+    const scenes = await Promise.all([first, second].map((game, index) => clients[index]!.callTool({ name: 'cocos_scene_query', arguments: { workspacePath: game.root, params: {} } })));
+    assert.deepEqual(scenes.map(scene => Json.object(Json.object(scene.structuredContent).result!).marker), ['single-http-a', 'single-http-b']);
+    for (const game of [first, second]) {
+      const backend = await game.connections.active();
+      assert.ok(backend?.embedded);
+      assert.equal(backend.pid, child.pid);
+      assert.equal(backend.endpoint, null);
+      await assert.rejects(readFile(join(game.root, '.codex-work/logs/cocos-shared-worker.log')), { code: 'ENOENT' });
+    }
+    const crossSession = await clients[0]!.callTool({ name: 'cocos_scene_query', arguments: { projectId: second.instance.projectId, params: {} } });
+    assert.equal(Json.object(Json.object(crossSession.structuredContent).error!).code, 'NOT_FOUND');
+    await new ProjectAuthorizations(f.installation).revoke(first.root);
+    const revoked = await clients[0]!.callTool({ name: 'cocos_scene_query', arguments: { projectId: first.instance.projectId, params: {} } });
+    assert.equal(Json.object(Json.object(revoked.structuredContent).error!).code, 'PATH_OUTSIDE_PROJECT');
+    assert.deepEqual(Json.object((await clients[0]!.callTool({ name: 'cocos_projects' })).structuredContent).rows, []);
+    await transports[0]!.terminateSession();
+    await f.stopped(first.connections);
+    const stillConnected = await clients[1]!.callTool({ name: 'cocos_scene_query', arguments: { projectId: second.instance.projectId, params: {} } });
+    assert.equal(Json.object(Json.object(stillConnected.structuredContent).result!).marker, 'single-http-b');
+    const status = await clients[1]!.callTool({ name: 'cocos_connection_status', arguments: { projectId: second.instance.projectId } });
+    assert.equal((Json.object(status.structuredContent).rows as JsonObject[])[0]!.backendPid, child.pid);
+    if (process.platform === 'darwin') {
+      const creatorPath = await f.creatorStub(second.root);
+      const started = await clients[1]!.callTool({ name: 'cocos_build_start', arguments: {
+        projectId: second.instance.projectId, creatorPath, platform: 'web-mobile', operationId: 'single-http-background-build',
+      } });
+      assert.notEqual(started.isError, true, JSON.stringify(started.structuredContent));
+      const job = Json.object(started.structuredContent), backend = await second.connections.active();
+      assert.equal(job.state, 'running');
+      await transports[1]!.terminateSession();
+      await delay(1200); // 超过工程空闲阈值，构建仍须持有原工程后台。
+      assert.equal((await second.connections.active())?.serviceId, backend?.serviceId);
+      const next = await openHttp();
+      const query = async () => Json.object((await next.callTool({ name: 'cocos_build_status', arguments: { workspacePath: second.root, jobId: job.jobId } })).structuredContent);
+      let build = await query();
+      for (let attempt = 0; build.state === 'running' && attempt < 80; attempt++) { await delay(100); build = await query(); }
+      assert.equal(build.state, 'succeeded', JSON.stringify(build));
+      await transports[2]!.terminateSession();
+    } else await transports[1]!.terminateSession();
+    await f.stopped(second.connections);
+    assert.equal((await connections.active())?.serviceId, descriptor.serviceId);
+  } finally {
+    await Promise.allSettled(transports.map(transport => transport.terminateSession()));
+    await Promise.allSettled(clients.map(client => client.close()));
+    child.kill('SIGTERM');
+    assert.equal(await exited, 0, logs);
+    await f.stopped(connections);
+    await f.close();
+  }
 });
 
 test('two independent stdio clients share one project worker and closing its first client preserves the second', async () => {
@@ -256,16 +348,7 @@ test('concurrent launcher startup has one authenticated router and rejects forge
 
 test('closing the last router session preserves a running build in its independent project worker', { skip: process.platform !== 'darwin' }, async () => {
   const f = new UnifiedFixture(); await f.setup(); const game = await f.game('background-build');
-  const creator = join(game.root, 'Creator.app'), executable = join(creator, 'Contents/MacOS/CocosCreator');
-  await mkdir(join(creator, 'Contents/Resources/app'), { recursive: true }); await mkdir(join(creator, 'Contents/MacOS'), { recursive: true });
-  await writeFile(join(creator, 'Contents/Resources/app/package.json'), JSON.stringify({ version: '3.8.8' }));
-  const account = join(game.root, '.codex-work/cache/creator-home/profiles/v2/editor'); await mkdir(account, { recursive: true });
-  await writeFile(join(account, 'user.json'), JSON.stringify({ session_id: 'fixture', session_key: 'fixture', cocos_uid: 1 }));
-  await writeFile(executable, `#!${process.execPath}
-const fs = require('node:fs'), path = require('node:path');
-const args = process.argv.slice(2), config = JSON.parse(fs.readFileSync(args[args.indexOf('--build') + 1].slice(11)));
-setTimeout(() => { fs.writeFileSync(path.join(config.buildPath, 'result.json'), '{}'); process.exit(36); }, 3500);
-`); await chmod(executable, 0o700);
+  const creator = await f.creatorStub(game.root);
   try {
     const client = await f.client();
     const job = await f.call(client, 'cocos_build_start', { workspacePath: game.root, creatorPath: creator, platform: 'web-mobile', operationId: 'shared-router-background-build' });

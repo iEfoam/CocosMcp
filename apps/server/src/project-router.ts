@@ -11,6 +11,7 @@ export class ProjectRouter implements McpRouting {
   readonly instructions = ProjectRouter.instructions;
   constructor(readonly connector: ProjectConnector, readonly catalog = new CapabilityCatalog(), private readonly workspacePath?: string) {}
   get projects() { return this.connector.projects; }
+  listProjects() { return this.connector.list(); }
   private result(value: JsonValue): CallToolResult { return new CaptureResult().format(value); }
   async call(name: string, args: JsonObject, context: ServerContext): Promise<CallToolResult> {
     const timings = new StageTimings();
@@ -29,7 +30,7 @@ export class ProjectRouter implements McpRouting {
     if (name === 'cocos_project_connect') return this.result(await this.connector.connect(Json.string(args.projectPath, 'projectPath'), typeof args.instanceId === 'string' ? args.instanceId : undefined, timings));
     if (name === 'cocos_project_disconnect') return this.result(await this.connector.disconnect(Json.string(args.projectId, 'projectId')));
     if (name === 'cocos_connection_status') return this.result(await this.connector.status(typeof args.projectId === 'string' ? args.projectId : undefined));
-    if (name === 'cocos_projects') return this.result(this.connector.list());
+    if (name === 'cocos_projects') return this.result(await this.listProjects());
     if (!args.projectId) {
       if (name === 'cocos_capability_search') return this.result(Json.value(this.catalog.search(typeof args.query === 'string' ? args.query : '', typeof args.module === 'string' ? args.module : undefined, Number(args.offset ?? 0), Number(args.limit ?? 100))));
       if (name === 'cocos_capability_describe') return this.result(Json.value(this.catalog.describe(Json.string(args.capabilityId, 'capabilityId'))));
@@ -65,7 +66,7 @@ export class ProjectRouter implements McpRouting {
     const path = typeof args.projectPath === 'string' ? args.projectPath : workspace ? (await this.connector.workspace(workspace, timings)).root : undefined;
     if (!path) throw new CocosError('INVALID_ARGUMENT', 'Provide workspacePath, projectPath or a connected projectId; the host has not supplied a reliable session workspace');
     const connected = Json.object(await this.connector.connect(path, typeof args.instanceId === 'string' ? args.instanceId : undefined, timings)), project = Json.object(connected.project!);
-    // 连接表由此 stdio 会话独占，工程标识由真实根路径生成；每次重新解析授权候选，不缓存旧授权选择。
+    // 连接表由此 MCP 会话独占，工程标识由真实根路径生成；每次重新解析授权候选，不缓存旧授权选择。
     const { workspacePath: _workspace, projectPath: _path, ...forwarded } = args;
     // 只复用本次 connect 已认证的候选来选择实例，不接收工具参数提供的快照。
     // 后端执行时仍核验实例身份，授权和服务身份也按原路径重新检查。
@@ -117,13 +118,13 @@ export class ProjectRouter implements McpRouting {
     const capability = this.registered(name, args);
     return capability ? this.capability(capability.id, args) : false;
   }
-  async resource(uri: string): Promise<ReadResourceResult> {
+  async resource(uri: string, context?: ServerContext): Promise<ReadResourceResult> {
     const url = new URL(uri), match = /^\/([a-f\d]{24})\/capabilities$/.exec(url.pathname);
     if (url.protocol !== 'cocos:' || url.hostname !== 'projects' || !match || url.search || url.hash) throw new CocosError('INVALID_ARGUMENT', 'Unknown project resource URI');
     const row = await this.connector.get(match[1]!); row.inFlight++;
     try {
       if ((await row.connections.active())?.serviceId !== row.descriptor.serviceId) throw new CocosError('CONTEXT_UNAVAILABLE', 'Backend identity changed; reconnect');
-      return await row.client.readResource({ uri }, { timeout: 10000 });
+      return await row.client.readResource({ uri }, { timeout: 10000, ...(context ? { signal: context.mcpReq.signal } : {}) });
     } finally { row.inFlight--; }
   }
 }

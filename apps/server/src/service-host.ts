@@ -1,9 +1,7 @@
-import { CocosApplication, ProjectRegistry } from '../../../packages/application/src/index.js';
+import type { ProjectRegistry } from '../../../packages/application/src/registry.js';
 import { ServiceConnections, type ServiceLease, type ServiceClientControl } from '../../../packages/application/src/service-connections.js';
-import { RuntimeGateway } from '../../../packages/application/src/runtime-gateway.js';
-import { BuildJobs } from '../../../packages/native-adapters/src/build.js';
 import { CocosError } from '../../../packages/contracts/src/index.js';
-import { CocosMcpServer } from './mcp.js';
+import { ProjectBackend } from './project-backend.js';
 import { McpTransport } from './transport.js';
 
 interface ServiceOptions {
@@ -15,14 +13,12 @@ interface ServiceOptions {
 /** CLI、离线 stdio 和面板共享同一启动/退出流程，服务归属不随面板打开关闭变化。 */
 export class ServiceHost {
   private readonly transport = new McpTransport();
-  private readonly builds = new BuildJobs();
-  private gateway: RuntimeGateway | undefined;
+  private readonly backend: ProjectBackend;
   private readonly leases: ServiceLease[] = [];
   private closing: Promise<void> | undefined;
   private starting: Promise<string | null> | undefined;
   private cleaning: Promise<void> | undefined;
-  private factory: CocosMcpServer | undefined;
-  constructor(private readonly projects: ProjectRegistry) {}
+  constructor(private readonly projects: ProjectRegistry) { this.backend = new ProjectBackend(projects); }
   start(options: ServiceOptions): Promise<string | null> {
     if (this.starting) return this.starting;
     if (this.closing) return Promise.reject(new CocosError('RESOURCE_BUSY', 'MCP service is closing'));
@@ -38,12 +34,7 @@ export class ServiceHost {
       for (const connection of [...connections].sort((a, b) => a.projectId.localeCompare(b.projectId))) {
         this.leases.push(await connection.claim(options.transport, options.owner, connection === connections[0] ? options.tokenFile : undefined, options.sharedControl));
       }
-      // 启动即恢复构建占用，不能等第一次 build 工具才发现仍存活的遗留进程。
-      for (const row of this.projects.list().rows) await this.builds.list(row.projectId, row.projectPath);
-      if (options.runtime !== false) { this.gateway = new RuntimeGateway(this.projects); console.error(`[CocosMCP] Development runtime gateway: 127.0.0.1:${await this.gateway.start()}`); }
-      const application = new CocosApplication(this.projects, undefined, undefined, options.allowProjectCode ?? false, this.gateway);
-      const factory = new CocosMcpServer(application, this.gateway, this.builds, options.allTools ?? false);
-      this.factory = factory;
+      const factory = await this.backend.start(options);
       let endpoint: string | null = null;
       if (options.transport === 'http') {
         // 共享后端地址由身份描述发现，不能覆盖用户为独立 HTTP 接入保存的端口。
@@ -73,12 +64,12 @@ export class ServiceHost {
     })();
     return this.closing;
   }
-  busy(): boolean { return Boolean(this.factory?.active() || this.builds.active() || this.gateway?.active()); }
+  busy(): boolean { return this.backend.busy(); }
   private cleanup(): Promise<void> {
     return this.cleaning ??= this.releaseResources();
   }
   private async releaseResources(): Promise<void> {
-    const results = await Promise.allSettled([this.transport.close(), this.gateway?.close(), this.builds.close()]);
+    const results = await Promise.allSettled([this.transport.close(), this.backend.close()]);
     const released = await Promise.allSettled(this.leases.map(lease => lease.close()));
     const failure = [...results, ...released].find(row => row.status === 'rejected');
     if (failure?.status === 'rejected') throw failure.reason;

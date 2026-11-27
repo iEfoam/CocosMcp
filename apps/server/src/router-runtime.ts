@@ -7,6 +7,11 @@ import { CocosError } from '../../../packages/contracts/src/index.js';
 
 /** 每个不可变客户端版本只有一个路由服务；升级不抢占旧会话持有的服务。 */
 export class RouterRuntime {
+  async persistentConnections(workspace: ProjectPaths): Promise<ServiceConnections> {
+    // 常驻模式的身份独立于客户端 buildId；更新安装包也不能并行启动第二个常驻服务。
+    return new ServiceConnections(await ProjectPaths.open(await workspace.work('cache', 'cocos-router/persistent')));
+  }
+
   async connections(workspace: ProjectPaths, workerFile: string): Promise<ServiceConnections> {
     const version = basename(dirname(workerFile));
     if (!/^[a-f\d]{16}$/.test(version)) throw new CocosError('VERIFICATION_FAILED', 'Router requires an installed immutable client version');

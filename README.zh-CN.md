@@ -192,7 +192,7 @@ Creator 2 场景加载字节证明仍可为 unknown；外部 Chrome MCP 端到�
 
 ## 快速开始
 
-多游戏工程建议使用[统一 stdio 客户端](docs/unified-client.md)：全局配置一次，AI 按任务动态连接工程，多个会话共享每工程后端。完成 `pnpm check` 后执行 `pnpm client:install`，也支持独立离线客户端 ZIP。
+多游戏工程可使用[单进程 HTTP 服务](docs/unified-client.md)。Codex 配置一个地址，多个聊天在同一个 MCP 进程中按需操作已授权的工程。完成 `pnpm check` 后执行 `pnpm client:install`，也支持独立离线客户端 ZIP。已有统一 stdio 配置可继续使用。
 
 ### 1. 安装与构建
 

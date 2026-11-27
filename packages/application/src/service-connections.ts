@@ -10,7 +10,7 @@ export interface ServiceDescriptor {
   schemaVersion: 1; projectId: string; projectPath: string; serviceId: string; pid: number;
   startedAt: string; transport: 'stdio' | 'http'; owner: 'client' | 'extension';
   status: 'starting' | 'running'; endpoint: string | null; identityEndpoint: string; tokenFile: string;
-  apiVersion?: number; mode?: 'shared'; clientControlEndpoint?: string;
+  apiVersion?: number; mode?: 'shared'; embedded?: true; clientControlEndpoint?: string;
 }
 
 export interface ServiceClientControl {
@@ -86,7 +86,8 @@ export class ServiceConnections {
     if ((row.apiVersion !== undefined && (!Number.isInteger(row.apiVersion) || row.apiVersion < 1)) ||
       (row.mode !== undefined && row.mode !== 'shared') ||
       (row.mode === 'shared' && (row.transport !== 'http' || row.owner !== 'client' || !this.local(row.clientControlEndpoint, '/clients') || new URL(row.clientControlEndpoint!).origin !== new URL(row.identityEndpoint).origin)) ||
-      (row.mode === undefined && row.clientControlEndpoint !== undefined)) throw new CocosError('VERIFICATION_FAILED', 'Invalid shared service descriptor');
+      (row.embedded !== undefined && (row.embedded !== true || row.transport !== 'stdio' || row.owner !== 'client' || row.mode !== undefined)) ||
+      (row.mode !== 'shared' && row.clientControlEndpoint !== undefined)) throw new CocosError('VERIFICATION_FAILED', 'Invalid service mode');
     return row;
   }
   private local(value: unknown, path: string): boolean {
@@ -112,7 +113,7 @@ export class ServiceConnections {
         call.once('close', () => clearTimeout(timeout)); call.once('error', reject); call.end('{}');
       });
       const actual = this.descriptor(value);
-      if (actual.serviceId === row.serviceId && actual.pid === row.pid && actual.identityEndpoint === row.identityEndpoint && actual.transport === row.transport && actual.owner === row.owner && actual.endpoint === row.endpoint && actual.status === row.status && actual.startedAt === row.startedAt && actual.tokenFile === row.tokenFile && actual.apiVersion === row.apiVersion && actual.mode === row.mode && actual.clientControlEndpoint === row.clientControlEndpoint) return actual;
+      if (actual.serviceId === row.serviceId && actual.pid === row.pid && actual.identityEndpoint === row.identityEndpoint && actual.transport === row.transport && actual.owner === row.owner && actual.endpoint === row.endpoint && actual.status === row.status && actual.startedAt === row.startedAt && actual.tokenFile === row.tokenFile && actual.apiVersion === row.apiVersion && actual.mode === row.mode && actual.embedded === row.embedded && actual.clientControlEndpoint === row.clientControlEndpoint) return actual;
     } catch { /* 存活但身份无法核实的进程不能被接管或停止。 */ }
     throw new CocosError('RESOURCE_BUSY', 'MCP service PID is alive but its authenticated identity is unavailable; retry after the owner recovers');
   }
@@ -131,8 +132,14 @@ export class ServiceConnections {
     });
   }
   async claim(transport: 'http' | 'stdio', owner: 'client' | 'extension', tokenFile?: string, control?: ServiceClientControl): Promise<ServiceLease> {
+    return this.acquire(new ServiceLease(this, transport, owner, tokenFile, control));
+  }
+  async claimEmbedded(): Promise<ServiceLease> {
+    // 沿用旧面板识别的无独立 HTTP 地址的客户端归属记录；embedded 表明执行由统一 HTTP 服务内托管。
+    return this.acquire(new ServiceLease(this, 'stdio', 'client', undefined, undefined, true));
+  }
+  private async acquire(lease: ServiceLease): Promise<ServiceLease> {
     await this.paths.work('cache', 'cocos-mcp');
-    const lease = new ServiceLease(this, transport, owner, tokenFile, control);
     const lock = await this.path('service.lock');
     try {
       await lease.startIdentity();
@@ -200,10 +207,11 @@ export class ServiceLease {
   private readonly descriptor: ServiceDescriptor;
   private tokenValue = '';
   private closed = false;
-  constructor(private readonly connections: ServiceConnections, transport: 'http' | 'stdio', owner: 'client' | 'extension', tokenFile = '.codex-work/cache/cocos-mcp/mcp-http-token', private readonly control?: ServiceClientControl) {
+  constructor(private readonly connections: ServiceConnections, transport: 'http' | 'stdio', owner: 'client' | 'extension', tokenFile = '.codex-work/cache/cocos-mcp/mcp-http-token', private readonly control?: ServiceClientControl, embedded?: true) {
     this.tokenFile = tokenFile;
     this.descriptor = { schemaVersion: 1, projectId: connections.projectId, projectPath: connections.paths.root, serviceId: randomUUID(), pid: process.pid,
-      startedAt: new Date().toISOString(), transport, owner, status: 'starting', endpoint: null, identityEndpoint: '', tokenFile, apiVersion: 1, ...(control ? { mode: 'shared' as const } : {}) };
+      startedAt: new Date().toISOString(), transport, owner, status: 'starting', endpoint: null, identityEndpoint: '', tokenFile, apiVersion: 1,
+      ...(control ? { mode: 'shared' as const } : {}), ...(embedded ? { embedded } : {}) };
   }
   snapshot(): ServiceDescriptor { return { ...this.descriptor }; }
   token(): string { return this.tokenValue; }

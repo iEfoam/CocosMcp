@@ -13,8 +13,9 @@ export interface McpRouting {
   readonly instructions: string;
   readonly catalog: CapabilityCatalog;
   readonly projects: ProjectRegistry;
+  listProjects(): Promise<{ rows: Array<{ projectId: string; projectPath: string }> }>;
   call(name: string, args: JsonObject, context: ServerContext): Promise<CallToolResult>;
-  resource(uri: string): Promise<ReadResourceResult>;
+  resource(uri: string, context: ServerContext): Promise<ReadResourceResult>;
 }
 
 export class CocosMcpServer {
@@ -60,7 +61,7 @@ export class CocosMcpServer {
     const envelope = { ...project, instanceId: z.string().optional(), runtimeInstanceId: z.string().optional(),
       operationId: z.string().min(1).max(128).optional(), expectedRevision: z.string().optional() };
     const read = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
-    const unavailable = () => this.result(() => { throw new CocosError('CONTEXT_UNAVAILABLE', 'Dynamic project connections require the unified stdio client'); });
+    const unavailable = () => this.result(() => { throw new CocosError('CONTEXT_UNAVAILABLE', 'Dynamic project connections require the unified client'); });
     this.tool(server, 'cocos_project_connect', { title: '连接 Creator 工程', description: '兼容显式连接入口；普通工程工具可直接传 workspacePath 或 projectPath 自动连接。此入口使用绝对工程路径，复用或启动工程后端，不启动编辑器或登录，返回工程与实例标识。', inputSchema: z.object({ projectPath: z.string().min(1).max(4096), instanceId: z.string().min(1).optional() }), annotations: { ...read, readOnlyHint: false } }, unavailable);
     this.tool(server, 'cocos_project_disconnect', { title: '断开工程连接', description: '仅释放当前客户端连接，不停止其他会话或运行中的构建', inputSchema: z.object(project), annotations: { ...read, readOnlyHint: false } }, unavailable);
     this.tool(server, 'cocos_connection_status', { title: '工程连接状态', description: '查看统一客户端已连接工程的后端身份、兼容性和编辑器状态，不返回凭据', inputSchema: z.object({ projectId: z.string().min(1).optional() }), annotations: read }, unavailable);
@@ -141,9 +142,12 @@ export class CocosMcpServer {
     }
     server.registerResource('coverage', 'cocos://coverage', { mimeType: 'application/json', description: '全部提案模块的覆盖状态' },
       uri => ({ contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(this.catalog.coverage()) }] }));
-    server.registerResource('project-capabilities', new ResourceTemplate('cocos://projects/{projectId}/capabilities', { list: async () => ({ resources: this.projects.list().rows.map(project => ({ uri: `cocos://projects/${project.projectId}/capabilities`, name: project.projectPath, mimeType: 'application/json' })) }) }),
-      { mimeType: 'application/json' }, async (uri, variables) => {
-        if (this.routing) return this.routing.resource(uri.href);
+    server.registerResource('project-capabilities', new ResourceTemplate('cocos://projects/{projectId}/capabilities', { list: async () => {
+      const { rows } = this.routing ? await this.routing.listProjects() : this.projects.list();
+      return { resources: rows.map(project => ({ uri: `cocos://projects/${project.projectId}/capabilities`, name: project.projectPath, mimeType: 'application/json' })) };
+    } }),
+      { mimeType: 'application/json' }, async (uri, variables, context) => {
+        if (this.routing) return this.routing.resource(uri.href, context);
         this.projects.paths(String(variables.projectId));
         return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(this.catalog.search('', undefined, 0, Number.MAX_SAFE_INTEGER)) }] };
       });
